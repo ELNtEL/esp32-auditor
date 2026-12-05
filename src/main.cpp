@@ -3,16 +3,19 @@
 #include <BLE.h>
 
 // ---------- data ----------
+enum ReportType { REPORT_WIFI, REPORT_BLE };   // REPORT_WIFI = 0, REPORT_BLE = 1
 
 typedef struct {
-  char     ssid[33];
-  uint8_t  bssid[6];
+  uint8_t  type;        // REPORT_WIFI or REPORT_BLE
+  char     name[33];    // SSID, or BLE device name ("" if none)
+  char     addr[18];    // address as text: "AA:BB:CC:11:22:33" + ending 0
   int8_t   rssi;
-  uint8_t  channel;
-  uint8_t  auth;
-} Netinfo;
+  uint8_t  channel;     
+  uint8_t  auth;        
+} Report;
 
-QueueHandle_t netQueue;
+
+QueueHandle_t reportQueue;
 
 // ---------- helpers ----------
 
@@ -33,17 +36,18 @@ const char *authName(int type) {
 // ---------- tasks ----------
 
 void taskWifiScan(void *param) {
-  Netinfo net;
+  Report r;
+  r.type = REPORT_WIFI;
   while (1) {
     int n = WiFi.scanNetworks();
     for (int i = 0; i < n; i++) {
-      strncpy(net.ssid, WiFi.SSID(i).c_str(), 32);
-      net.ssid[32] = 0;
-      memcpy(net.bssid, WiFi.BSSID(i), 6);
-      net.rssi    = WiFi.RSSI(i);
-      net.channel = WiFi.channel(i);
-      net.auth    = WiFi.encryptionType(i);
-      xQueueSend(netQueue, &net, 0);
+      strncpy(r.name, WiFi.SSID(i).c_str(), 32); r.name[32] = 0;
+      strncpy(r.addr, WiFi.BSSIDstr(i).c_str(), 17); r.addr[17] = 0;
+     
+      r.rssi    = WiFi.RSSI(i);
+      r.channel = WiFi.channel(i);
+      r.auth    = WiFi.encryptionType(i);
+      xQueueSend(reportQueue, &r, 0);
     }
     WiFi.scanDelete();
     vTaskDelay(pdMS_TO_TICKS(5000));
@@ -51,18 +55,23 @@ void taskWifiScan(void *param) {
 }
 
 void taskReporter(void *param) {
-  Netinfo net;
+  Report r;
   while (1) {
-    xQueueReceive(netQueue, &net, portMAX_DELAY);
-    Serial.printf("WIFI  %-24s %02X:%02X:%02X:%02X:%02X:%02X  ch%2d  %4d dBm  %s",
-                  net.ssid[0] ? net.ssid : "<hidden>",
-                  net.bssid[0], net.bssid[1], net.bssid[2],
-                  net.bssid[3], net.bssid[4], net.bssid[5],
-                  net.channel, net.rssi, authName(net.auth));
-    if (net.auth <= 2) {
-      Serial.print("  <-- WEAK");
+    xQueueReceive(reportQueue, &r, portMAX_DELAY);
+
+    if (r.type == REPORT_WIFI) {
+      Serial.printf("WIFI  %-24s %s  ch%2d  %4d dBm  %s",
+                    r.name[0] ? r.name : "<hidden>",
+                    r.addr, r.channel, r.rssi, authName(r.auth));
+      if (r.auth <= 2) {
+        Serial.print("  <-- WEAK");
+      }
+      Serial.println();
+    } else {
+      Serial.printf("BLE   %-24s %s        %4d dBm\n",
+                    r.name[0] ? r.name : "",
+                    r.addr, r.rssi);
     }
-    Serial.println();
   }
 }
 
@@ -73,16 +82,27 @@ void taskBleScan(void *param) {
 
   while (1) {
     BLEScan::Results results = scan.startBlocking(5000);   // listen for 5 s
-    Serial.printf("\n--- %d BLE devices ---\n", results.size());
+    
+    Report r;
+    
+
 
     for (const BLEAdvertisedDevice &dev : results) {
-      Serial.printf("BLE   %s  %4d dBm  ",
-                    dev.getAddress().toString().c_str(),
-                    dev.getRSSI());
-      if (dev.haveName()) {
-        Serial.print(dev.getName().c_str());
+      r.type = REPORT_BLE;
+      strncpy(r.addr, dev.getAddress().toString().c_str(), 17); r.addr[17] = 0;
+      r.rssi= dev.getRSSI();
+      r.channel = 0;
+      r.auth = 0;
+
+
+      if(dev.haveName()){
+        strncpy(r.name, dev.getName().c_str(), 32); r.name[32] = 0;
+
+      }else{
+        r.name[0] =0;
       }
-      Serial.println();
+      xQueueSend(reportQueue, &r, 0);
+
     }
 
     vTaskDelay(pdMS_TO_TICKS(5000));
@@ -96,7 +116,7 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
 
-  netQueue = xQueueCreate(20, sizeof(Netinfo));
+  reportQueue = xQueueCreate(30, sizeof(Report));
 
   xTaskCreate(taskWifiScan, "wifiScan", 4096, NULL, 1, NULL);
   xTaskCreate(taskReporter, "reporter", 4096, NULL, 1, NULL);
