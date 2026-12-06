@@ -1,128 +1,67 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <BLE.h>
+#include <esp_wifi.h>
 
-// ---------- data ----------
-enum ReportType { REPORT_WIFI, REPORT_BLE };   // REPORT_WIFI = 0, REPORT_BLE = 1
+typedef struct{
+  uint8_t kind;
+  uint8_t sender[6];
+  uint8_t rssi;
 
-typedef struct {
-  uint8_t  type;        // REPORT_WIFI or REPORT_BLE
-  char     name[33];    // SSID, or BLE device name ("" if none)
-  char     addr[18];    // address as text: "AA:BB:CC:11:22:33" + ending 0
-  int8_t   rssi;
-  uint8_t  channel;     
-  uint8_t  auth;        
-} Report;
+}FrameInfo;
 
 
-QueueHandle_t reportQueue;
+QueueHandle_t frameQueue;
 
-// ---------- helpers ----------
 
-const char *authName(int type) {
-  switch (type) {
-    case 0: return "OPEN";
-    case 1: return "WEP";
-    case 2: return "WPA";
-    case 3: return "WPA2";
-    case 4: return "WPA/WPA2";
-    case 5: return "WPA2-ENT";
-    case 6: return "WPA3";
-    case 7: return "WPA2/WPA3";
-    default: return "OTHER";
+
+volatile uint32_t beaconCount = 0;
+volatile uint32_t deauthCount = 0;
+volatile  int8_t lastBeaconRssi = 0;
+volatile uint8_t lastBeaconSender[6];
+
+void snifferCallback(void *buf, wifi_promiscuous_pkt_type_t type) {
+  wifi_promiscuous_pkt_t *pkt = (wifi_promiscuous_pkt_t *)buf;
+
+  
+  
+
+  
+
+  if(firstByte == 0x80){
+
+    beaconCount++;
+    lastBeaconRssi = pkt->rx_ctrl.rssi;
+    memcpy((void *)lastBeaconSender, pkt->payload + 10, 6);
   }
-}
-
-// ---------- tasks ----------
-
-void taskWifiScan(void *param) {
-  Report r;
-  r.type = REPORT_WIFI;
-  while (1) {
-    int n = WiFi.scanNetworks();
-    for (int i = 0; i < n; i++) {
-      strncpy(r.name, WiFi.SSID(i).c_str(), 32); r.name[32] = 0;
-      strncpy(r.addr, WiFi.BSSIDstr(i).c_str(), 17); r.addr[17] = 0;
-     
-      r.rssi    = WiFi.RSSI(i);
-      r.channel = WiFi.channel(i);
-      r.auth    = WiFi.encryptionType(i);
-      xQueueSend(reportQueue, &r, 0);
-    }
-    WiFi.scanDelete();
-    vTaskDelay(pdMS_TO_TICKS(5000));
+  else if(firstByte == 0xC0){
+    deauthCount++;
   }
+frameCount++;
+
+
+
+
+ 
 }
-
-void taskReporter(void *param) {
-  Report r;
-  while (1) {
-    xQueueReceive(reportQueue, &r, portMAX_DELAY);
-
-    if (r.type == REPORT_WIFI) {
-      Serial.printf("WIFI  %-24s %s  ch%2d  %4d dBm  %s",
-                    r.name[0] ? r.name : "<hidden>",
-                    r.addr, r.channel, r.rssi, authName(r.auth));
-      if (r.auth <= 2) {
-        Serial.print("  <-- WEAK");
-      }
-      Serial.println();
-    } else {
-      Serial.printf("BLE   %-24s %s        %4d dBm\n",
-                    r.name[0] ? r.name : "",
-                    r.addr, r.rssi);
-    }
-  }
-}
-
-void taskBleScan(void *param) {
-  BLE.begin("auditor");
-  BLEScan scan = BLE.getScan();
-  scan.setActiveScan(true);
-
-  while (1) {
-    BLEScan::Results results = scan.startBlocking(5000);   // listen for 5 s
-    
-    Report r;
-    
-
-
-    for (const BLEAdvertisedDevice &dev : results) {
-      r.type = REPORT_BLE;
-      strncpy(r.addr, dev.getAddress().toString().c_str(), 17); r.addr[17] = 0;
-      r.rssi= dev.getRSSI();
-      r.channel = 0;
-      r.auth = 0;
-
-
-      if(dev.haveName()){
-        strncpy(r.name, dev.getName().c_str(), 32); r.name[32] = 0;
-
-      }else{
-        r.name[0] =0;
-      }
-      xQueueSend(reportQueue, &r, 0);
-
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(5000));
-  }
-}
-
-// ---------- setup ----------
 
 void setup() {
   Serial.begin(115200);
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
 
-  reportQueue = xQueueCreate(30, sizeof(Report));
-
-  xTaskCreate(taskWifiScan, "wifiScan", 4096, NULL, 1, NULL);
-  xTaskCreate(taskReporter, "reporter", 4096, NULL, 1, NULL);
-  xTaskCreate(taskBleScan,  "bleScan",  8192, NULL, 1, NULL);
+  esp_wifi_set_promiscuous_rx_cb(snifferCallback);   // "call this function for each frame"
+  esp_wifi_set_promiscuous(true);                    // turn sniffing on
+  esp_wifi_set_channel(11, WIFI_SECOND_CHAN_NONE);   // listen on channel 11
 }
 
 void loop() {
-  vTaskDelay(pdMS_TO_TICKS(1000));
+  
+ Serial.printf("beacons: %u   deauths: %u   last: %02X:%02X:%02X:%02X:%02X:%02X  %d dBm\n",
+              beaconCount, deauthCount,
+              lastBeaconSender[0], lastBeaconSender[1], lastBeaconSender[2],
+              lastBeaconSender[3], lastBeaconSender[4], lastBeaconSender[5],
+              lastBeaconRssi);
+  beaconCount = 0;
+  deauthCount = 0;
+  delay(1000);
 }
