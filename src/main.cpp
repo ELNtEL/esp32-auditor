@@ -10,6 +10,7 @@ typedef struct{
   uint8_t bssid[6];
   uint8_t channel;
   int8_t rssi;
+  bool encrypted;
 
 }BeaconInfo;
 
@@ -23,6 +24,7 @@ typedef struct{
   char ssid[33];
   uint8_t bssid[6];
   uint8_t channel;
+  bool encrypted;
 
 }SeenAP;
 
@@ -64,17 +66,43 @@ int findExact(BeaconInfo *b) {
   return -1;
 }
 
+bool ssidKnown(BeaconInfo *b){
+  for(int i=0; i<tableCount; i++){
+    if(strcmp(table[i].ssid, b->ssid) == 0 ){
+      return true;
+    
+    }
+  }return false;
+}
+
+void addEntry(BeaconInfo *b){
+  if(tableCount >= 30) return;
+  else{
+    memcpy(table[tableCount].bssid, b->bssid, 6);
+    strcpy(table[tableCount].ssid, b->ssid);
+    table[tableCount].encrypted = b->encrypted;
+    
+
+    table[tableCount].channel = b->channel;
+    tableCount++;
+
+  }
+}
+
 void snifferCallback(void *buf, wifi_promiscuous_pkt_type_t type) {
   wifi_promiscuous_pkt_t *pkt = (wifi_promiscuous_pkt_t *)buf;
   uint8_t firstByte = pkt->payload[0];
 
+
   if (firstByte == 0x80) {                       // beacon
     beaconCount++;
+    
 
     BeaconInfo info;
     memcpy(info.bssid, pkt->payload + 10, 6);
     info.channel = pkt->rx_ctrl.channel;
     info.rssi    = pkt->rx_ctrl.rssi;
+    info.encrypted = pkt->payload[34] & 0x10;
     info.ssid[0] = 0;                            // empty unless we find a valid name
 
     uint8_t *p = pkt->payload + 36;
@@ -94,22 +122,53 @@ void snifferCallback(void *buf, wifi_promiscuous_pkt_type_t type) {
   }
 }
 
+bool knownIsEncrypted(const BeaconInfo *b){
+  for(int i =0; i < tableCount; i++){
+    if(strcmp(table[i].ssid, b->ssid) == 0){
+      if(table[i].encrypted){
+        return true;
+      }
+      
+
+    }
+
+  }return false;
+}
+
 void printMac(volatile uint8_t *m) {
   Serial.printf("%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
 }
-void taskTwinDetector(void *param){
+void taskTwinDetector(void *param) {
   BeaconInfo b;
+  while (1) {
+    xQueueReceive(BeaconQueue, &b, portMAX_DELAY);   
 
-  while(1){
-    xQueueReceive(BeaconQueue, &b, portMAX_DELAY);
+    if (b.ssid[0] == 0) continue;          
+    if (findExact(&b) >= 0) continue;       
 
-    Serial.printf("%-24s ", b.ssid[0] ? b.ssid : "<hidden>");
-    printMac(b.bssid);
-    Serial.printf("  ch%2u  %d dBm\n", b.channel, b.rssi);
+    bool learning = millis() < LEARNING_MS; 
+
+    if (ssidKnown(&b) && !learning) {
+      
+      if (knownIsEncrypted(&b) && !b.encrypted) {
+        Serial.print("!!! HIGH ALERT: OPEN copy of protected network ");
+      } else {
+        Serial.print("! notice: extra access point for ");
+      }
+      Serial.printf("\"%s\": ", b.ssid);
+      printMac(b.bssid);
+      Serial.printf("  ch%u  %d dBm  %s\n", b.channel, b.rssi,
+                    b.encrypted ? "encrypted" : "OPEN");
+    } else {
+     
+      Serial.printf("new network: %-24s ", b.ssid);
+      printMac(b.bssid);
+      Serial.printf("  ch%u  %s\n", b.channel, b.encrypted ? "encrypted" : "OPEN");
+    }
+
+    addEntry(&b);                          
   }
-  
 }
-
 
 
 void setup() {
@@ -117,7 +176,7 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   BeaconQueue = xQueueCreate(50, sizeof(BeaconInfo));
-  xTaskCreate(taskTwinDetector, "twin", 4069, NULL, 1, NULL);
+  xTaskCreate(taskTwinDetector, "twin", 4096, NULL, 1, NULL);
 
 
 
@@ -130,12 +189,8 @@ void setup() {
 }
 
 void loop() {
-  Serial.printf("beacons: %u   deauths: %u\n", beaconCount, deauthCount);
-
-  Serial.printf("  last beacon: %-24s ",
-                LastBeaconSsid[0] ? (const char *)LastBeaconSsid : "<hidden>");
-  printMac(lastBeaconSender);
-  Serial.printf("  %d dBm\n", lastBeaconRssi);
+  Serial.printf("beacons: %u   deauths: %u   known APs: %d\n",
+                beaconCount, deauthCount, tableCount);
 
   if (deauthCount > DEAUTH_THRESHOLD) {
     Serial.printf("!!! ALERT: possible deauth flood on channel %u !!!\n", lastDeauthChannel);
