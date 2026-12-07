@@ -4,8 +4,9 @@
 #include <PubSubClient.h>
 #include "secrets.h"
 
-#define DEAUTH_THRESHOLD 3
-#define LEARNING_MS      60000
+#define DEAUTH_THRESHOLD  3
+#define LEARNING_MS       60000
+#define REPORT_EVERY_MS   30000
 
 // ---------- types ----------
 
@@ -32,6 +33,7 @@ typedef struct {
 
 QueueHandle_t alertQueue;
 QueueHandle_t BeaconQueue;
+TaskHandle_t  hopHandle = NULL;
 
 WiFiClient   netClient;
 PubSubClient mqtt(netClient);
@@ -46,6 +48,8 @@ volatile uint8_t  lastDeauthReceiver[6];
 volatile uint8_t  lastDeauthChannel = 0;
 volatile uint8_t  currentChannel = 1;
 
+unsigned long lastReport = 0;
+
 // ---------- helpers ----------
 
 void printMac(volatile uint8_t *m) {
@@ -57,13 +61,23 @@ void formatMac(char *out, volatile uint8_t *m) {
   snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
 }
 
-bool publishOnce(const char *topic, const char *message) {
+// connect to Wi-Fi, wait up to 10 s. returns true if connected
+bool connectWifi() {
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED) {
-    if (millis() - start > 10000) return false;
+    if (millis() - start > 10000) {
+      WiFi.disconnect();
+      return false;
+    }
     delay(200);
   }
+  return true;
+}
+
+// one message: used once at startup
+bool publishOnce(const char *topic, const char *message) {
+  if (!connectWifi()) return false;
 
   mqtt.setServer(MQTT_HOST, 1883);
   bool ok = false;
@@ -71,9 +85,26 @@ bool publishOnce(const char *topic, const char *message) {
     ok = mqtt.publish(topic, message);
     mqtt.disconnect();
   }
-
   WiFi.disconnect();
   return ok;
+}
+
+// heartbeat + every waiting alert, in one connection. returns alerts sent, or -1
+int publishAllAlerts() {
+  if (!connectWifi()) return -1;            // alerts stay in the queue for next time
+
+  int sent = 0;
+  mqtt.setServer(MQTT_HOST, 1883);
+  if (mqtt.connect("esp32-auditor", MQTT_USER, MQTT_PASS)) {
+    mqtt.publish("auditor/status", "alive");
+    Alert a;
+    while (xQueueReceive(alertQueue, &a, 0) == pdTRUE) {
+      if (mqtt.publish("auditor/alerts", a.text)) sent++;
+    }
+    mqtt.disconnect();
+  }
+  WiFi.disconnect();
+  return sent;
 }
 
 // ---------- evil twin table ----------
@@ -110,7 +141,7 @@ void addEntry(const BeaconInfo *b) {
   tableCount++;
 }
 
-// ---------- sniffer ----------
+// ---------- sniffer (runs for every frame: keep it tiny) ----------
 
 void snifferCallback(void *buf, wifi_promiscuous_pkt_type_t type) {
   wifi_promiscuous_pkt_t *pkt = (wifi_promiscuous_pkt_t *)buf;
@@ -123,10 +154,10 @@ void snifferCallback(void *buf, wifi_promiscuous_pkt_type_t type) {
     memcpy(info.bssid, pkt->payload + 10, 6);
     info.channel   = pkt->rx_ctrl.channel;
     info.rssi      = pkt->rx_ctrl.rssi;
-    info.encrypted = pkt->payload[34] & 0x10;
+    info.encrypted = pkt->payload[34] & 0x10;      // capability: privacy bit
     info.ssid[0]   = 0;
 
-    uint8_t *p = pkt->payload + 36;
+    uint8_t *p = pkt->payload + 36;                // first tag: SSID
     uint8_t tagId  = p[0];
     uint8_t tagLen = p[1];
     if (tagId == 0 && tagLen <= 32 && pkt->rx_ctrl.sig_len > 38 + tagLen) {
@@ -159,8 +190,8 @@ void taskTwinDetector(void *param) {
   while (1) {
     xQueueReceive(BeaconQueue, &b, portMAX_DELAY);
 
-    if (b.ssid[0] == 0) continue;
-    if (findExact(&b) >= 0) continue;
+    if (b.ssid[0] == 0) continue;                  // hidden network
+    if (findExact(&b) >= 0) continue;              // already known AP
 
     bool learning = millis() < LEARNING_MS;
 
@@ -197,14 +228,16 @@ void setup() {
   BeaconQueue = xQueueCreate(50, sizeof(BeaconInfo));
   alertQueue  = xQueueCreate(20, sizeof(Alert));
 
-  bool ok = publishOnce("auditor/status", "online");     // before sniffing: radio still free
+  bool ok = publishOnce("auditor/status", "online");     // radio still free: report first
   Serial.println(ok ? "MQTT: published 'online'" : "MQTT: failed");
 
   xTaskCreate(taskTwinDetector, "twin", 4096, NULL, 1, NULL);
 
   esp_wifi_set_promiscuous_rx_cb(snifferCallback);
   esp_wifi_set_promiscuous(true);
-  xTaskCreate(taskChannelHop, "hop", 2048, NULL, 1, NULL);
+  xTaskCreate(taskChannelHop, "hop", 2048, NULL, 1, &hopHandle);
+
+  lastReport = millis();
 }
 
 void loop() {
@@ -224,11 +257,19 @@ void loop() {
     Serial.println(a.text);
   }
 
-  // for now: empty the alerts queue and show what's waiting (step 4 will publish these)
-  Alert a;
-  while (xQueueReceive(alertQueue, &a, 0) == pdTRUE) {
-    Serial.print("[queued alert] ");
-    Serial.println(a.text);
+  // every 30 s: stop listening, report, listen again
+  if (millis() - lastReport > REPORT_EVERY_MS) {
+    Serial.println("--- reporting ---");
+    vTaskSuspend(hopHandle);              // 1. stop hopping
+    esp_wifi_set_promiscuous(false);      // 2. stop sniffing
+
+    int sent = publishAllAlerts();        // 3. connect, publish, disconnect
+    if (sent < 0) Serial.println("report failed: Wi-Fi not reachable, alerts kept");
+    else          Serial.printf("published %d alerts\n", sent);
+
+    esp_wifi_set_promiscuous(true);       // 4. sniff again
+    vTaskResume(hopHandle);               // 5. hop again
+    lastReport = millis();
   }
 
   beaconCount = 0;
